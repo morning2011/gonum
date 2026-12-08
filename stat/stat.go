@@ -360,7 +360,7 @@ func CDF(q float64, c CumulantKind, x, weights []float64) float64 {
 	if weights == nil {
 		sumWeights = float64(len(x))
 	} else {
-		sumWeights = floats.Sum(weights)
+		sumWeights = totalWeights(weights)
 	}
 
 	// Calculate the index
@@ -370,7 +370,7 @@ func CDF(q float64, c CumulantKind, x, weights []float64) float64 {
 		var w float64
 		for i, v := range x {
 			if v > q {
-				return w / sumWeights
+				return cdfFraction(w, sumWeights)
 			}
 			if weights == nil {
 				w++
@@ -382,6 +382,21 @@ func CDF(q float64, c CumulantKind, x, weights []float64) float64 {
 	default:
 		panic("stat: bad cumulant kind")
 	}
+}
+
+// cdfFraction returns the cumulative fraction represented by w out of
+// sumWeights. The numerator and denominator are accumulated in the same order
+// and so cannot differ by more than rounding, but the ratio is nonetheless
+// clamped to [0, 1] so CDF always returns a valid probability.
+func cdfFraction(w, sumWeights float64) float64 {
+	f := w / sumWeights
+	if f < 0 {
+		return 0
+	}
+	if f > 1 {
+		return 1
+	}
+	return f
 }
 
 // ChiSquare computes the chi-square distance between the observed frequencies 'obs' and
@@ -1371,7 +1386,7 @@ func Quantile(p float64, c CumulantKind, x, weights []float64) float64 {
 	if weights == nil {
 		sumWeights = float64(len(x))
 	} else {
-		sumWeights = floats.Sum(weights)
+		sumWeights = totalWeights(weights)
 	}
 	switch c {
 	case Empirical:
@@ -1383,7 +1398,39 @@ func Quantile(p float64, c CumulantKind, x, weights []float64) float64 {
 	}
 }
 
+// totalWeights returns the sum of the weights. It is implemented in pure Go
+// with a fixed accumulation order so that the result is identical across
+// builds, including builds that replace the generic floating-point routines
+// with architecture-specific assembly. The callers tolerate the small
+// rounding gap between this total and their in-order cumulative sums by
+// handling p == 1 explicitly and falling back to the largest sample if the
+// running cumulative sum never quite reaches the target.
+func totalWeights(weights []float64) float64 {
+	// Accumulate into four independent lanes so the loop can be vectorized;
+	// the lanes are combined in a fixed order to keep the result deterministic.
+	var s0, s1, s2, s3 float64
+	n := len(weights)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		s0 += weights[i]
+		s1 += weights[i+1]
+		s2 += weights[i+2]
+		s3 += weights[i+3]
+	}
+	var tail float64
+	for ; i < n; i++ {
+		tail += weights[i]
+	}
+	return (s0 + s1) + (s2 + s3) + tail
+}
+
 func empiricalQuantile(p float64, x, weights []float64, sumWeights float64) float64 {
+	// The quantile at p == 1 is the largest sample. Handle it directly so
+	// the result does not depend on rounding between the total weight and the
+	// in-order cumulative sum.
+	if p == 1 {
+		return x[len(x)-1]
+	}
 	var cumsum float64
 	fidx := p * sumWeights
 	for i := range x {
@@ -1396,10 +1443,20 @@ func empiricalQuantile(p float64, x, weights []float64, sumWeights float64) floa
 			return x[i]
 		}
 	}
-	panic("impossible")
+	// Rounding in the floating-point products and sums can leave the running
+	// cumulative sum a rounding below fidx near the top of the range. The
+	// last sample is then the empirical quantile.
+	return x[len(x)-1]
 }
 
 func linInterpQuantile(p float64, x, weights []float64, sumWeights float64) float64 {
+	// The quantile at p == 1 is the largest sample. Returning it directly
+	// avoids interpolating inside the final bin when the total weight rounds
+	// above the in-order cumulative sum, and keeps the result monotonic in p
+	// across the top of the range.
+	if p == 1 {
+		return x[len(x)-1]
+	}
 	var cumsum float64
 	fidx := p * sumWeights
 	for i := range x {
@@ -1416,10 +1473,30 @@ func linInterpQuantile(p float64, x, weights []float64, sumWeights float64) floa
 			if weights != nil {
 				t /= weights[i]
 			}
-			return t*x[i-1] + (1-t)*x[i]
+			// fidx lies within the bin ending at cumsum, so t is in [0, 1]
+			// apart from floating-point rounding. Clamping keeps the
+			// interpolation between the two bracketing samples. Clamping the
+			// resulting value to the bin as well removes the sub-ULP
+			// overshoot that would otherwise make consecutive probabilities
+			// return slightly decreasing values at bin boundaries.
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+			q := t*x[i-1] + (1-t)*x[i]
+			if q < x[i-1] {
+				return x[i-1]
+			}
+			if q > x[i] {
+				return x[i]
+			}
+			return q
 		}
 	}
-	panic("impossible")
+	// Rounding can leave the final cumulative sum below fidx near the top of
+	// the range; the largest sample is then the interpolated quantile.
+	return x[len(x)-1]
 }
 
 // Skew computes the skewness of the sample data.
