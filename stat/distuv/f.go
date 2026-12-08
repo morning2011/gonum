@@ -29,7 +29,22 @@ type F struct {
 
 // CDF computes the value of the cumulative density function at x.
 func (f F) CDF(x float64) float64 {
-	return mathext.RegIncBeta(f.D1/2, f.D2/2, f.D1*x/(f.D1*x+f.D2))
+	if x < 0 {
+		return 0
+	}
+	if math.IsInf(x, 1) {
+		return 1
+	}
+	a := f.D1 / 2
+	b := f.D2 / 2
+	z, q := f.fBetaCoordinates(x)
+	if z <= 0.5 {
+		return mathext.RegIncBeta(a, b, z)
+	}
+	// Evaluate the complementary tail directly. When z rounds to 1 the
+	// direct beta call would return 1 and lose a tail that may still be
+	// appreciable for small D2.
+	return 1 - mathext.RegIncBeta(b, a, q)
 }
 
 // ExKurtosis returns the excess kurtosis of the distribution.
@@ -45,7 +60,82 @@ func (f F) ExKurtosis() float64 {
 // LogProb computes the natural logarithm of the value of the probability
 // density function at x.
 func (f F) LogProb(x float64) float64 {
-	return 0.5*(f.D1*math.Log(f.D1*x)+f.D2*math.Log(f.D2)-(f.D1+f.D2)*math.Log(f.D1*x+f.D2)) - math.Log(x) - mathext.Lbeta(f.D1/2, f.D2/2)
+	if x < 0 {
+		return math.Inf(-1)
+	}
+	if math.IsInf(x, 1) {
+		return math.Inf(-1)
+	}
+	if x == 0 {
+		// Limit of the density at the origin: it vanishes for D1 > 2,
+		// equals 1 for D1 == 2, and diverges for D1 < 2.
+		switch {
+		case f.D1 < 2:
+			return math.Inf(1)
+		case f.D1 == 2:
+			return 0
+		default:
+			return math.Inf(-1)
+		}
+	}
+	// Fast path: the direct log-density expression is accurate for all
+	// regular parameters and evaluation points.
+	lp := 0.5*(f.D1*math.Log(f.D1*x)+f.D2*math.Log(f.D2)-(f.D1+f.D2)*math.Log(f.D1*x+f.D2)) - math.Log(x) - mathext.Lbeta(f.D1/2, f.D2/2)
+	if math.IsNaN(lp) || math.IsInf(lp, 0) {
+		// Extreme parameters or tails can overflow the intermediate
+		// products; evaluate the equivalent beta-coordinate form in log
+		// space instead.
+		return f.logProbStable(x)
+	}
+	return lp
+}
+
+// logProbStable evaluates the F log-density through the beta coordinate
+// z = D1*x/(D1*x+D2):
+//
+//	log f = (a-1)*log z + (b+1)*log(1-z) - log B(a,b) + log(D1/D2),
+//
+// with a = D1/2 and b = D2/2. Let r = log(D1*x/D2); the small-coordinate
+// logarithm is obtained with Log1p(Exp(+/-r)) so subtracting two near-equal
+// large logarithms cannot cancel the tail correction.
+func (f F) logProbStable(x float64) float64 {
+	a := f.D1 / 2
+	b := f.D2 / 2
+	ld1 := logPositive(f.D1)
+	ld2 := logPositive(f.D2)
+	r := ld1 + logPositive(x) - ld2
+	var logZ, logQ float64
+	if r <= 0 {
+		l1p := math.Log1p(math.Exp(r))
+		logQ = -l1p
+		logZ = r - l1p
+	} else {
+		l1p := math.Log1p(math.Exp(-r))
+		logZ = -l1p
+		logQ = -r - l1p
+	}
+	return (a-1)*logZ + (b+1)*logQ - mathext.Lbeta(a, b) + ld1 - ld2
+}
+
+// fBetaCoordinates returns z = D1*x/(D1*x+D2) and q = D2/(D1*x+D2) = 1-z
+// for x > 0. The ratios are formed directly so q remains available even
+// when z rounds to 1; a log-space path handles products or sums that
+// overflow float64.
+func (f F) fBetaCoordinates(x float64) (z, q float64) {
+	t := f.D1 * x
+	if !math.IsInf(t, 0) {
+		den := t + f.D2
+		if !math.IsInf(den, 0) {
+			z = t / den
+			q = f.D2 / den
+			return z, q
+		}
+	}
+	ld1 := logPositive(f.D1)
+	ld2 := logPositive(f.D2)
+	logU := ld1 + logPositive(x)
+	logDen := logAddExp(logU, ld2)
+	return math.Exp(logU - logDen), math.Exp(ld2 - logDen)
 }
 
 // Mean returns the mean of the probability distribution.
@@ -118,7 +208,24 @@ func (f F) StdDev() float64 {
 
 // Survival returns the survival function (complementary CDF) at x.
 func (f F) Survival(x float64) float64 {
-	return 1 - f.CDF(x)
+	if x < 0 {
+		return 1
+	}
+	if math.IsInf(x, 1) {
+		return 0
+	}
+	a := f.D1 / 2
+	b := f.D2 / 2
+	z, q := f.fBetaCoordinates(x)
+	if q <= 0.5 {
+		// The upper tail is the small coordinate; I_q(b,a) is the
+		// survival function and is evaluated directly.
+		return mathext.RegIncBeta(b, a, q)
+	}
+	// Here z < 0.5: evaluate the small lower-tail CDF directly (q is
+	// close to 1 and passing it to the beta routine would make it
+	// recover 1-q by cancellation) and take its complement.
+	return 1 - mathext.RegIncBeta(a, b, z)
 }
 
 // Variance returns the variance of the probability distribution.

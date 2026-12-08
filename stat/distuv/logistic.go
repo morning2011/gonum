@@ -24,7 +24,12 @@ type Logistic struct {
 
 // CDF computes the value of the cumulative density function at x.
 func (l Logistic) CDF(x float64) float64 {
-	return 1 / (1 + math.Exp(-(x-l.Mu)/l.S))
+	z := (x - l.Mu) / l.S
+	if z >= 0 {
+		return 1 / (1 + math.Exp(-z))
+	}
+	e := math.Exp(z)
+	return e / (1 + e)
 }
 
 // ExKurtosis returns the excess kurtosis of the distribution.
@@ -35,7 +40,11 @@ func (l Logistic) ExKurtosis() float64 {
 // LogProb computes the natural logarithm of the value of the probability
 // density function at x.
 func (l Logistic) LogProb(x float64) float64 {
-	return x - 2*math.Log(math.Exp(x)+1)
+	z := math.Abs((x - l.Mu) / l.S)
+	// Standardize x and subtract log S. The symmetry of the logistic
+	// density lets Exp only see a non-positive argument, so neither tail
+	// can overflow. logPositive keeps subnormal scales accurate.
+	return -z - 2*math.Log(1+math.Exp(-z)) - logPositive(l.S)
 }
 
 // Mean returns the mean of the probability distribution.
@@ -66,8 +75,26 @@ func (l Logistic) NumParameters() int {
 
 // Prob computes the value of the probability density function at x.
 func (l Logistic) Prob(x float64) float64 {
-	E := math.Exp(-(x - l.Mu) / l.S)
-	return E / (l.S * math.Pow(1+E, 2))
+	z := math.Abs((x - l.Mu) / l.S)
+	e := math.Exp(-z)
+	if e < 0x1p-1022 {
+		// In the tails, apply the scale before the exponential underflows.
+		// Compute the square root of the density to preserve subnormal results.
+		var logS float64
+		if l.S > 0 && l.S < 0x1p-1022 {
+			// Normalize subnormal scales before taking the logarithm;
+			// math.Log is inaccurate for subnormal arguments on amd64.
+			logS = math.Log(l.S*0x1p52) - 52*math.Ln2
+		} else {
+			logS = math.Log(l.S)
+		}
+		e = math.Exp((-z - logS) / 2)
+		return e * e
+	}
+	// Use symmetry to avoid exponential overflow, and divide by the scale
+	// last so that the denominator cannot overflow for large scales.
+	d := 1 + e
+	return (e / (d * d)) / l.S
 }
 
 // Quantile returns the inverse of the cumulative distribution function.
@@ -89,7 +116,12 @@ func (l Logistic) StdDev() float64 {
 
 // Survival returns the survival function (complementary CDF) at x.
 func (l Logistic) Survival(x float64) float64 {
-	return 1 - l.CDF(x)
+	z := (x - l.Mu) / l.S
+	if z >= 0 {
+		e := math.Exp(-z)
+		return e / (1 + e)
+	}
+	return 1 / (1 + math.Exp(z))
 }
 
 // Variance returns the variance of the probability distribution.

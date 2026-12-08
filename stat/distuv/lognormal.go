@@ -21,7 +21,10 @@ type LogNormal struct {
 
 // CDF computes the value of the cumulative density function at x.
 func (l LogNormal) CDF(x float64) float64 {
-	return 0.5 * math.Erfc(-(math.Log(x)-l.Mu)/(math.Sqrt2*l.Sigma))
+	if x <= 0 {
+		return 0
+	}
+	return 0.5 * math.Erfc(-(logPositive(x)-l.Mu)/(math.Sqrt2*l.Sigma))
 }
 
 // Entropy returns the differential entropy of the distribution.
@@ -37,12 +40,12 @@ func (l LogNormal) ExKurtosis() float64 {
 
 // LogProb computes the natural logarithm of the value of the probability density function at x.
 func (l LogNormal) LogProb(x float64) float64 {
-	if x < 0 {
+	if x <= 0 {
 		return math.Inf(-1)
 	}
-	logx := math.Log(x)
+	logx := logPositive(x)
 	normdiff := (logx - l.Mu) / l.Sigma
-	return -0.5*normdiff*normdiff - logx - math.Log(l.Sigma) - logRoot2Pi
+	return -0.5*normdiff*normdiff - logx - logPositive(l.Sigma) - logRoot2Pi
 }
 
 // Mean returns the mean of the probability distribution.
@@ -103,7 +106,12 @@ func (l LogNormal) StdDev() float64 {
 
 // Survival returns the survival function (complementary CDF) at x.
 func (l LogNormal) Survival(x float64) float64 {
-	return 0.5 * (1 - math.Erf((math.Log(x)-l.Mu)/(math.Sqrt2*l.Sigma)))
+	if x <= 0 {
+		return 1
+	}
+	// Use Erfc directly instead of 1-Erf so that extreme upper-tail
+	// probabilities are not lost to cancellation.
+	return 0.5 * math.Erfc((logPositive(x)-l.Mu)/(math.Sqrt2*l.Sigma))
 }
 
 // Variance returns the variance of the probability distribution.

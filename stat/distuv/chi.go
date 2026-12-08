@@ -29,7 +29,24 @@ type Chi struct {
 
 // CDF computes the value of the cumulative density function at x.
 func (c Chi) CDF(x float64) float64 {
-	return mathext.GammaIncReg(c.K/2, (x*x)/2)
+	if x < 0 {
+		return 0
+	}
+	a := c.K / 2
+	t := x * x / 2
+	if t > 0 {
+		return mathext.GammaIncReg(a, t)
+	}
+	if x == 0 {
+		return 0
+	}
+	// For extremely small x the quantity x*x/2 underflows to zero even
+	// though the CDF itself is still representable. For tiny t the lower
+	// regularized gamma satisfies P(a,t) ~ t^a/Γ(a+1); evaluate it in
+	// log space from log(x) without forming t.
+	logT := 2*logPositive(x) - math.Ln2
+	lg, _ := math.Lgamma(a + 1)
+	return math.Exp(a*logT - lg)
 }
 
 // Entropy returns the differential entropy of the distribution.
@@ -52,7 +69,18 @@ func (c Chi) LogProb(x float64) float64 {
 		return math.Inf(-1)
 	}
 	lg, _ := math.Lgamma(c.K / 2)
-	return (c.K-1)*math.Log(x) - (x*x)/2 - (c.K/2-1)*math.Ln2 - lg
+	if x == 0 {
+		// Boundary limit of the chi density at the origin.
+		switch {
+		case c.K < 1:
+			return math.Inf(1)
+		case c.K == 1:
+			return 0.5*math.Ln2 - lg
+		default:
+			return math.Inf(-1)
+		}
+	}
+	return (c.K-1)*logPositive(x) - (x*x)/2 - (c.K/2-1)*math.Ln2 - lg
 }
 
 // Mean returns the mean of the probability distribution.
