@@ -439,14 +439,31 @@ func CircularMean(x, weights []float64) float64 {
 //
 // The lengths of x and y must be equal. If weights is nil then all of the
 // weights are 1. If weights is not nil, then len(x) must equal len(weights).
+//
+// The two-pass corrected implementation below is used unchanged for data at
+// ordinary scale. At extreme scales the products entering the denominator can
+// overflow or underflow (which would make the correlation zero or infinite), in
+// which case the correlation is evaluated in scale-normalized coordinates.
 func Correlation(x, y, weights []float64) float64 {
-	// This is a two-pass corrected implementation. It is an adaptation of the
-	// algorithm used in the MeanVariance function, which applies a correction
-	// to the typical two pass approach.
-
 	if len(x) != len(y) {
 		panic("stat: slice length mismatch")
 	}
+	c, healthy := stableCorrelationFast(x, y, weights)
+	if healthy {
+		return c
+	}
+	return stableCorrelation(x, y, weights)
+}
+
+// stableCorrelationFast is the original two-pass corrected correlation
+// implementation. It returns healthy=false when the arithmetic shows signs of
+// scale-induced overflow or underflow, in which case the caller should use
+// stableCorrelation. No per-element checking is performed, so the hot loop
+// keeps its original cost.
+func stableCorrelationFast(x, y, weights []float64) (c float64, healthy bool) {
+	// This is a two-pass corrected implementation. It is an adaptation of the
+	// algorithm used in the MeanVariance function, which applies a correction
+	// to the typical two pass approach.
 	xu := Mean(x, weights)
 	yu := Mean(y, weights)
 	var (
@@ -456,6 +473,7 @@ func Correlation(x, y, weights []float64) float64 {
 		xcompensation float64
 		ycompensation float64
 	)
+	var sumWeights float64
 	if weights == nil {
 		for i, xv := range x {
 			yv := y[i]
@@ -473,11 +491,13 @@ func Correlation(x, y, weights []float64) float64 {
 		sxx -= xcompensation * xcompensation / float64(len(x))
 		syy -= ycompensation * ycompensation / float64(len(x))
 
-		return (sxy - xcompensation*ycompensation/float64(len(x))) / math.Sqrt(sxx*syy)
-
+		num := sxy - xcompensation*ycompensation/float64(len(x))
+		denArg := sxx * syy
+		c = num / math.Sqrt(denArg)
+		healthy = stableCorrelationHealthy(xu, yu, num, sxx, syy, denArg, c)
+		return c, healthy
 	}
 
-	var sumWeights float64
 	for i, xv := range x {
 		w := weights[i]
 		yv := y[i]
@@ -499,7 +519,29 @@ func Correlation(x, y, weights []float64) float64 {
 	sxx -= xcompensation * xcompensation / sumWeights
 	syy -= ycompensation * ycompensation / sumWeights
 
-	return (sxy - xcompensation*ycompensation/sumWeights) / math.Sqrt(sxx*syy)
+	num := sxy - xcompensation*ycompensation/sumWeights
+	denArg := sxx * syy
+	c = num / math.Sqrt(denArg)
+	healthy = stableCorrelationHealthy(xu, yu, num, sxx, syy, denArg, c)
+	return c, healthy
+}
+
+// stableCorrelationHealthy checks the results of the fast correlation
+// computation for scale-related failure signatures. It uses only quantities
+// already computed, so it adds no work to the element loops.
+func stableCorrelationHealthy(xu, yu, num, sxx, syy, denArg, c float64) bool {
+	if !stableFiniteFloat(xu) || !stableFiniteFloat(yu) || !stableFiniteFloat(num) ||
+		!stableFiniteFloat(sxx) || !stableFiniteFloat(syy) || !stableFiniteFloat(denArg) || !stableFiniteFloat(c) {
+		return false
+	}
+	// The product of the two corrected sums of squares underflowed to zero
+	// while at least one of the sums or the cross term is nonzero: the true
+	// denominator is positive but was lost, which would make the correlation
+	// infinite or zero.
+	if denArg == 0 && (sxx != 0 || syy != 0 || num != 0) {
+		return false
+	}
+	return true
 }
 
 // Kendall returns the weighted Tau-a Kendall correlation between the
@@ -1187,9 +1229,21 @@ func RNoughtSquared(x, y, weights []float64, beta float64) float64 {
 //
 // If weights is nil then all of the weights are 1. If weights is not nil, then
 // len(x) must equal len(weights).
+//
+// The implementation uses the fast assembly-accelerated summation for data at
+// ordinary scale. When the data are scaled to an extreme magnitude and the
+// direct sum overflows, the mean is computed in a scale-normalized manner so
+// that the result remains scale invariant.
 func Mean(x, weights []float64) float64 {
 	if weights == nil {
-		return floats.Sum(x) / float64(len(x))
+		// This is the original fast path, including the assembly Sum
+		// implementation on amd64. The zero-length case yields NaN through
+		// division by zero, as before.
+		m := floats.Sum(x) / float64(len(x))
+		if stableFiniteFloat(m) || len(x) == 0 {
+			return m
+		}
+		return stableMean(x, nil)
 	}
 	if len(x) != len(weights) {
 		panic("stat: slice length mismatch")
@@ -1202,7 +1256,11 @@ func Mean(x, weights []float64) float64 {
 		sumValues += w * x[i]
 		sumWeights += w
 	}
-	return sumValues / sumWeights
+	m := sumValues / sumWeights
+	if stableFiniteFloat(m) {
+		return m
+	}
+	return stableMean(x, weights)
 }
 
 // Mode returns the most common value in the dataset specified by x and the
@@ -1547,9 +1605,14 @@ func StdDev(x, weights []float64) float64 {
 
 // MeanStdDev returns the sample mean and unbiased standard deviation
 // When weights sum to 1 or less, a biased variance estimator should be used.
+//
+// The standard deviation is recovered from the scale-normalized variance when
+// the direct squared variance would overflow or underflow at extreme data
+// scales, so the returned standard deviation remains representable whenever
+// the true standard deviation is.
 func MeanStdDev(x, weights []float64) (mean, std float64) {
-	mean, variance := MeanVariance(x, weights)
-	return mean, math.Sqrt(variance)
+	mean, _, std = stableMeanVarianceStd(x, weights, false)
+	return mean, std
 }
 
 // StdErr returns the standard error in the mean with the given values.
@@ -1586,13 +1649,16 @@ func Variance(x, weights []float64) float64 {
 // If weights is nil then all of the weights are 1. If weights is not nil, then
 // len(x) must equal len(weights).
 // When weights sum to 1 or less, a biased variance estimator should be used.
+//
+// For data at ordinary scale the corrected two-pass implementation is used
+// directly. At extreme scales, where the squared deviations can overflow or
+// underflow, the moments are evaluated after scale normalization and the
+// results are transformed back, preserving the scale relations
+// Mean(c*x)=c*Mean(x) and Variance(c*x)=c^2*Variance(x) for representable
+// results.
 func MeanVariance(x, weights []float64) (mean, variance float64) {
-	var (
-		unnormalisedVariance float64
-		sumWeights           float64
-	)
-	mean, unnormalisedVariance, sumWeights = meanUnnormalisedVarianceSumWeights(x, weights)
-	return mean, unnormalisedVariance / (sumWeights - 1)
+	mean, variance, _ = stableMeanVarianceStd(x, weights, false)
+	return mean, variance
 }
 
 // PopMeanVariance computes the sample mean and biased variance (also known as
@@ -1605,19 +1671,15 @@ func MeanVariance(x, weights []float64) (mean, variance float64) {
 // If weights is nil then all of the weights are 1. If weights is not nil, then
 // len(x) must equal len(weights).
 func PopMeanVariance(x, weights []float64) (mean, variance float64) {
-	var (
-		unnormalisedVariance float64
-		sumWeights           float64
-	)
-	mean, unnormalisedVariance, sumWeights = meanUnnormalisedVarianceSumWeights(x, weights)
-	return mean, unnormalisedVariance / sumWeights
+	mean, variance, _ = stableMeanVarianceStd(x, weights, true)
+	return mean, variance
 }
 
 // PopMeanStdDev returns the sample mean and biased standard deviation
 // (also known as "population standard deviation").
 func PopMeanStdDev(x, weights []float64) (mean, std float64) {
-	mean, variance := PopMeanVariance(x, weights)
-	return mean, math.Sqrt(variance)
+	mean, _, std = stableMeanVarianceStd(x, weights, true)
+	return mean, std
 }
 
 // PopStdDev returns the population standard deviation, i.e., a square root
@@ -1636,6 +1698,27 @@ func PopStdDev(x, weights []float64) float64 {
 func PopVariance(x, weights []float64) float64 {
 	_, variance := PopMeanVariance(x, weights)
 	return variance
+}
+
+// stableMeanVarianceStd dispatches to the original corrected two-pass
+// computation for data at a safe scale and to the scale-normalized engine
+// otherwise. It returns the mean, the variance under the requested estimator
+// (biased if biased is true, sample/unbiased otherwise) and the corresponding
+// standard deviation. For the fast path the standard deviation is exactly
+// math.Sqrt(variance), as in the original implementation; for the stable path
+// it is recovered from the normalized variance so that it does not overflow or
+// underflow through the squared scale.
+func stableMeanVarianceStd(x, weights []float64, biased bool) (mean, variance, std float64) {
+	mean, unnormalisedVariance, sumWeights := meanUnnormalisedVarianceSumWeights(x, weights)
+	if stableCoreHealthy(mean, unnormalisedVariance, sumWeights, x, weights) {
+		if biased {
+			variance = unnormalisedVariance / sumWeights
+		} else {
+			variance = unnormalisedVariance / (sumWeights - 1)
+		}
+		return mean, variance, math.Sqrt(variance)
+	}
+	return stableMoments(x, weights, biased)
 }
 
 func meanUnnormalisedVarianceSumWeights(x, weights []float64) (mean, unnormalisedVariance, sumWeights float64) {
